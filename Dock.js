@@ -100,7 +100,9 @@ function buildEntries(windows, pinned, opts) {
       })
       for (var pa = 0; pa < group.length; pa++) placed[opts.normalizedAddress(group[pa])] = true
     } else {
-      entries.push({ kind: "pinned", pinId: pid, entryId: pid, entry: opts.entryForId(pid), toplevel: null })
+      var trayActive = opts.trayActiveFor ? !!opts.trayActiveFor(pid) : false
+      var trayItem = opts.trayItemForId ? (opts.trayItemForId(pid) || null) : null
+      entries.push({ kind: "pinned", pinId: pid, entryId: pid, entry: opts.entryForId(pid), toplevel: null, trayActive: trayActive, trayItem: trayItem })
     }
   }
   var tailGroups = []
@@ -132,7 +134,7 @@ function buildEntries(windows, pinned, opts) {
   var sig = ""
   for (var s = 0; s < entries.length; s++) {
     var e = entries[s]
-    if (e.kind === "pinned") { sig += "p:" + e.entryId + ";"; continue }
+    if (e.kind === "pinned") { sig += "p:" + e.entryId + (e.trayActive ? ":t" : "") + ";"; continue }
     sig += (e.pinId ? "P" : "T") + ":" + e.appKey + ":"
     for (var sa = 0; sa < e.windows.length; sa++) {
       var swa = opts.normalizedAddress(e.windows[sa])

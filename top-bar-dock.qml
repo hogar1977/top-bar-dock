@@ -41,6 +41,16 @@ BarWidget {
   property var menuEntry: null
   property Item menuAnchor: null
   property var menuItems: []
+  // Tray-bridge (prototype): borrowed menu only, chip icons stay desktop.
+  property var activeTrayItem: null
+  property var submenuStack: []
+  property bool menuLevelSettling: false
+  readonly property int submenuDepth: submenuStack.length
+  readonly property string trayMenuTitle: submenuDepth > 0 ? submenuStack[submenuDepth - 1].title : ""
+  readonly property var trayMenuChildren: submenuDepth > 0
+    ? (submenuStack[submenuDepth - 1].opener.children || [])
+    : (trayMenuOpener.children || [])
+  readonly property bool hasTrayMenu: activeTrayItem !== null && trayMenuChildren !== undefined && trayMenuChildren !== null
 
   implicitWidth: chipRow.implicitWidth
   implicitHeight: chipRow.implicitHeight
@@ -61,13 +71,49 @@ BarWidget {
   function activateTile(w) { if (dock) dock.activateTile(w) }
   function closeWindow(w) { if (dock) dock.closeWindow(w) }
 
+  function trayItemFor(entryObj) { return dock ? dock.trayItemForEntryObj(entryObj) : null }
+
+  function resetTrayMenu() {
+    menuLevelSettling = false
+    menuLevelSettleTimer.stop()
+    var openers = submenuStack
+    submenuStack = []
+    for (var i = openers.length - 1; i >= 0; i--) {
+      try { openers[i].opener.destroy() } catch (e) {}
+    }
+  }
+
+  function enterTraySubmenu(entry, title) {
+    var opener = submenuOpenerComponent.createObject(root, { menu: entry })
+    if (!opener) return
+    var stack = submenuStack.slice()
+    stack.push({ opener: opener, title: title })
+    submenuStack = stack
+    menuLevelSettling = true
+    menuLevelSettleTimer.restart()
+  }
+
+  function leaveTraySubmenu() {
+    if (submenuStack.length === 0) return
+    var stack = submenuStack.slice()
+    var top = stack.pop()
+    submenuStack = stack
+    try { top.opener.destroy() } catch (e) {}
+    menuLevelSettling = true
+    menuLevelSettleTimer.restart()
+  }
+
   function openMenu(anchorItem, entryObj) {
+    root.resetTrayMenu()
     root.menuAnchor = anchorItem
     root.menuEntry = entryObj
     root.menuItems = dock ? dock.menuItemsFor(entryObj) : []
+    root.activeTrayItem = root.trayItemFor(entryObj)
   }
 
   function closeMenu() {
+    root.resetTrayMenu()
+    root.activeTrayItem = null
     root.menuEntry = null
     root.menuAnchor = null
   }
@@ -116,6 +162,22 @@ BarWidget {
     }
   }
 
+  Timer {
+    id: menuLevelSettleTimer
+    interval: 250
+    onTriggered: root.menuLevelSettling = false
+  }
+
+  Component {
+    id: submenuOpenerComponent
+    QsMenuOpener {}
+  }
+
+  QsMenuOpener {
+    id: trayMenuOpener
+    menu: root.activeTrayItem ? root.activeTrayItem.menu : null
+  }
+
   GridLayout {
     id: chipRow
     columns: root.vertical ? 1 : Math.max(1, root.dockEntries.length)
@@ -145,6 +207,10 @@ BarWidget {
         readonly property bool elsewhereSingle: !pinnedSlot && !multi && elsewhere
         readonly property string pinHost: pinnedSlot ? modelData.entryId : (modelData.pinId || "")
         readonly property bool draggedPin: root.dragOrder !== null && chip.pinHost === root.dragId
+        // Tray-only pinned app alive in the background: same visual language
+        // as minimized, desktop full-color icon unchanged.
+        readonly property bool trayActive: pinnedSlot && !!modelData.trayActive
+        readonly property var trayItem: modelData.trayItem || null
 
         bar: root.bar
         text: ""
@@ -171,7 +237,13 @@ BarWidget {
           root.cancelAllPreviews()
           if (button === Qt.LeftButton) {
             if (pinnedSlot) {
-              root.launchPinned(modelData.entryId)
+              // Background-only pinned app: show its window like restore,
+              // never launch a duplicate. Falls back to launch otherwise.
+              if (chip.trayActive && chip.trayItem && !chip.trayItem.onlyMenu) {
+                try { chip.trayItem.activate() } catch (e) { root.launchPinned(modelData.entryId) }
+              } else {
+                root.launchPinned(modelData.entryId)
+              }
             } else if (chip.multi) {
               root.previewTimer.stop()
               root.previewAnchor = chip
@@ -285,14 +357,14 @@ BarWidget {
 
         Loader {
           id: segIndicator
-          active: !chip.pinnedSlot && chip.windows && chip.windows.length > 0
+          active: (!chip.pinnedSlot && chip.windows && chip.windows.length > 0) || chip.trayActive
           anchors.horizontalCenter: parent.horizontalCenter
           anchors.bottom: parent.bottom
           anchors.bottomMargin: Style.space(1)
           sourceComponent: segmentedIndicatorComp
 
           readonly property var winList: chip.windows
-          readonly property bool groupMinimized: chip.minimized
+          readonly property bool groupMinimized: chip.minimized || (chip.pinnedSlot && chip.trayActive)
         }
 
         Component {
@@ -622,54 +694,239 @@ BarWidget {
     owner: menuOwner
     triggerMode: "click"
     open: root.menuEntry !== null
-    contentWidth: menuCard.fittedContentWidth(Style.space(170))
-    contentHeight: menuCard.fittedContentHeight(menuColumn.implicitHeight)
+    contentWidth: menuCard.fittedContentWidth(Style.space(232))
+    contentHeight: menuCard.fittedContentHeight(menuLayout.implicitHeight, Style.space(420))
     padding: Style.space(6)
 
-    Column {
-      id: menuColumn
-      width: parent.width
-      spacing: Style.space(2)
+    Flickable {
+      id: menuFlick
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: menuLayout.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.VerticalFlick
+      interactive: contentHeight > height
+      onVisibleChanged: if (!visible) root.resetTrayMenu()
 
-      Repeater {
-        model: root.menuItems
+      Column {
+        id: menuLayout
+        width: menuFlick.width
+        spacing: Style.space(2)
 
+        Repeater {
+          model: root.menuItems
+
+          Rectangle {
+            id: menuRow
+            required property var modelData
+            width: menuLayout.width
+            height: Style.space(26)
+            radius: Style.space(4)
+            color: itemHover.hovered
+              ? Util.alpha(root.bar ? root.bar.barForeground : Color.foreground, 0.12) : "transparent"
+
+            Behavior on color {
+              ColorAnimation { duration: 100 }
+            }
+
+            HoverHandler { id: itemHover }
+
+            TapHandler {
+              onTapped: {
+                var entry = root.menuEntry
+                var action = menuRow.modelData.action
+                root.closeMenu()
+                if (entry && action) action(entry)
+              }
+            }
+
+            Text {
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(8)
+              anchors.leftMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              text: menuRow.modelData.label
+              textFormat: Text.PlainText
+              color: menuRow.modelData.destructive ? Color.urgent
+                : (root.bar ? root.bar.barForeground : Color.foreground)
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.body
+            }
+          }
+        }
+
+        // Separator between dock actions (top) and borrowed tray items.
         Rectangle {
-          id: menuRow
-          required property var modelData
-          width: menuColumn.width
-          height: Style.space(26)
+          visible: root.menuItems.length > 0 && root.trayMenuChildren.length > 0
+          width: menuLayout.width
+          implicitHeight: visible ? Style.space(11) : 0
+          color: "transparent"
+
+          Rectangle {
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(10)
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            height: 1
+            color: Util.alpha(root.bar ? root.bar.barForeground : Color.foreground, 0.25)
+          }
+        }
+
+        // Submenu header with way back (tray section only).
+        Rectangle {
+          visible: root.submenuDepth > 0
+          width: menuLayout.width
+          height: Style.space(30)
           radius: Style.space(4)
-          color: itemHover.hovered
+          color: trayBackHover.hovered
             ? Util.alpha(root.bar ? root.bar.barForeground : Color.foreground, 0.12) : "transparent"
 
-          Behavior on color {
-            ColorAnimation { duration: 100 }
-          }
-
-          HoverHandler { id: itemHover }
+          HoverHandler { id: trayBackHover }
 
           TapHandler {
             onTapped: {
-              var entry = root.menuEntry
-              var action = menuRow.modelData.action
-              root.closeMenu()
-              if (entry && action) action(entry)
+              if (root.menuLevelSettling) return
+              menuFlick.contentY = 0
+              root.leaveTraySubmenu()
             }
           }
 
           Text {
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.rightMargin: Style.space(8)
-            anchors.leftMargin: Style.space(8)
             anchors.verticalCenter: parent.verticalCenter
-            text: menuRow.modelData.label
-            textFormat: Text.PlainText
-            color: menuRow.modelData.destructive ? Color.urgent
-              : (root.bar ? root.bar.barForeground : Color.foreground)
+            anchors.left: parent.left
+            width: Style.space(22)
+            horizontalAlignment: Text.AlignHCenter
+            text: "‹"
+            color: root.bar ? root.bar.barForeground : Color.foreground
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.body
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(28)
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(10)
+            text: root.trayMenuTitle
+            color: root.bar ? root.bar.barForeground : Color.foreground
+            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            elide: Text.ElideRight
+          }
+        }
+
+        Repeater {
+          model: root.trayMenuChildren
+
+          Item {
+            id: trayRow
+            required property var modelData
+            required property int index
+
+            readonly property string rowText: String(modelData.text || "")
+            readonly property string trayTitle: root.activeTrayItem ? String(root.activeTrayItem.title || root.activeTrayItem.id || "") : ""
+            readonly property bool atRoot: root.submenuDepth === 0
+            readonly property bool rootTitleEntry: atRoot && index === 0 && modelData.hasChildren && rowText.toLowerCase() === trayTitle.toLowerCase()
+            readonly property bool leadingSeparator: atRoot && modelData.isSeparator && index <= 1
+            readonly property bool hiddenRow: rootTitleEntry || leadingSeparator
+
+            visible: !hiddenRow
+            width: menuLayout.width
+            implicitHeight: hiddenRow ? 0 : (modelData.isSeparator ? Style.space(11) : Style.space(30))
+            opacity: modelData.enabled ? 1.0 : 0.45
+
+            Rectangle {
+              visible: modelData.isSeparator
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(10)
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              height: 1
+              color: Util.alpha(root.bar ? root.bar.barForeground : Color.foreground, 0.25)
+            }
+
+            Rectangle {
+              visible: !modelData.isSeparator
+              anchors.fill: parent
+              radius: Style.space(4)
+              color: trayRowHover.containsMouse && modelData.enabled
+                ? Util.alpha(root.bar ? root.bar.barForeground : Color.foreground, 0.12) : "transparent"
+            }
+
+            Text {
+              visible: !modelData.isSeparator && modelData.buttonType !== QsMenuButtonType.None
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.left: parent.left
+              width: Style.space(22)
+              horizontalAlignment: Text.AlignHCenter
+              text: modelData.checkState === Qt.Checked ? "✓" : ""
+              color: root.bar ? root.bar.barForeground : Color.foreground
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            Image {
+              id: trayRowIcon
+              visible: !modelData.isSeparator && String(modelData.icon || "") !== ""
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(24)
+              width: Style.space(16)
+              height: Style.space(16)
+              fillMode: Image.PreserveAspectFit
+              sourceSize.width: width * Screen.devicePixelRatio
+              sourceSize.height: height * Screen.devicePixelRatio
+              source: modelData.icon
+            }
+
+            Text {
+              visible: !modelData.isSeparator
+              textFormat: Text.PlainText
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.left: parent.left
+              anchors.leftMargin: trayRowIcon.visible ? Style.space(46) : Style.space(28)
+              anchors.right: traySubGlyph.left
+              anchors.rightMargin: Style.space(8)
+              text: trayRow.rowText
+              color: root.bar ? root.bar.barForeground : Color.foreground
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              elide: Text.ElideRight
+            }
+
+            Text {
+              id: traySubGlyph
+              visible: !modelData.isSeparator && modelData.hasChildren
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(10)
+              text: "›"
+              color: root.bar ? root.bar.barForeground : Color.foreground
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            HoverHandler { id: trayRowHover }
+
+            TapHandler {
+              onTapped: {
+                if (root.menuLevelSettling) return
+                if (!trayRow.modelData.enabled || trayRow.modelData.isSeparator) return
+                if (trayRow.modelData.hasChildren) {
+                  menuFlick.contentY = 0
+                  root.enterTraySubmenu(trayRow.modelData, trayRow.rowText)
+                } else {
+                  try { trayRow.modelData.triggered() } catch (e) {}
+                  root.closeMenu()
+                }
+              }
+            }
           }
         }
       }

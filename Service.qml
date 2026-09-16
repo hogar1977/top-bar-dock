@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
+import Quickshell.Services.SystemTray
 import qs.Commons
 
 import "Identity.js" as Identity
@@ -9,6 +10,7 @@ import "Windows.js" as Windows
 import "Compositor.js" as Compositor
 import "Dock.js" as Dock
 import "Persistence.js" as Persistence
+import "Process.js" as Proc
 
 Item {
   id: root
@@ -58,6 +60,11 @@ Item {
   property bool migratedLegacy: false
   property bool persistReady: false
   property bool upgradingPins: false
+  // Prototype: per-PID process facts for exact identity (GIO file, exe,
+  // terminal -e arg, children, --app= URL). Filled by procInfoScan.
+  property var procInfoByPid: ({})
+  property var launchHistory: []
+  property bool procInfoPending: false
 
   function identityCtx() {
     return {
@@ -65,8 +72,29 @@ Item {
       entryIndex: root.entryIndex,
       snapshotByAddress: root.snapshotByAddress,
       identityCache: root.identityCache,
-      identityGeneration: root.identityGeneration
+      identityGeneration: root.identityGeneration,
+      proc: Proc,
+      procInfoByPid: root.procInfoByPid,
+      launchHistory: root.launchHistory
     }
+  }
+
+  function recordLaunch(entryId) {
+    var id = String(entryId || "").trim()
+    if (!id) return
+    var next = root.launchHistory.slice()
+    next.push({ id: id, ts: Date.now() })
+    while (next.length > 20) next.shift()
+    root.launchHistory = next
+  }
+
+  function pruneLaunchHistory() {
+    var now = Date.now()
+    var next = []
+    for (var i = 0; i < root.launchHistory.length; i++) {
+      if (now - Number(root.launchHistory[i].ts || 0) <= 30000) next.push(root.launchHistory[i])
+    }
+    if (next.length !== root.launchHistory.length) root.launchHistory = next
   }
 
   function isMinimized(toplevel) {
@@ -111,6 +139,71 @@ Item {
 
   function pinMatchesWindow(pinId, toplevel) {
     return Identity.pinMatchesWindow(root.identityCtx(), root.isRelevantWindow, pinId, toplevel)
+  }
+
+  // --- Tray bridge (prototype): read-only. Tray icons stay in omarchy.tray;
+  // the dock only borrows the *menu* for matching desktop-id chips. Chip
+  // icons always stay full-color desktop icons, never tray icons.
+  readonly property var systemTrayItems: SystemTray.items.values
+
+  function trayNorm(value) {
+    return String(value || "").toLowerCase().trim()
+  }
+
+  function trayScoreFor(item, desktopId, desktopName) {
+    var id = root.trayNorm(desktopId)
+    var name = root.trayNorm(desktopName)
+    var iid = root.trayNorm(item.id)
+    var title = root.trayNorm(item.title)
+    var tip = root.trayNorm(item.tooltipTitle)
+    if (!id && !name) return 0
+    if (id && (iid === id || title === id || tip === id)) return 3
+    if (name && (iid === name || title === name || tip === name)) return 2
+    if (id && id.length >= 3 && (iid.indexOf(id) !== -1 || title.indexOf(id) !== -1)) return 1
+    if (name && name.length >= 4 && (iid.indexOf(name) !== -1 || title.indexOf(name) !== -1)) return 1
+    return 0
+  }
+
+  function trayItemForDesktopId(desktopId, desktopName) {
+    if (!desktopId && !desktopName) return null
+    var items = root.systemTrayItems || []
+    var best = null
+    var bestScore = 0
+    for (var i = 0; i < items.length; i++) {
+      var s = root.trayScoreFor(items[i], desktopId, desktopName)
+      if (s > bestScore) {
+        bestScore = s
+        best = items[i]
+      }
+    }
+    return bestScore > 0 ? best : null
+  }
+
+  function trayItemForToplevel(toplevel) {
+    var e = root.desktopEntry(toplevel)
+    if (!e) {
+      var pinId = root.windowPinId(toplevel)
+      if (pinId) return root.trayItemForDesktopId(pinId, "")
+      return null
+    }
+    return root.trayItemForDesktopId(e.id, e.name)
+  }
+
+  function trayItemForEntryObj(entryObj) {
+    if (!entryObj) return null
+    if (entryObj.toplevel) return root.trayItemForToplevel(entryObj.toplevel)
+    var id = entryObj.entryId || entryObj.pinId || entryObj.appKey || ""
+    var entry = entryObj.entry || (id ? root.entryForId(id) : null)
+    return root.trayItemForDesktopId(entry ? entry.id : id, entry ? entry.name : "")
+  }
+
+  // Pinned chip shows minimized-style indicator when its app is alive in
+  // the tray even with no Hyprland window (nordvpn/steam-background/...).
+  function trayActiveFor(pinId) {
+    if (!pinId) return false
+    var entry = root.entryForId(pinId)
+    var item = root.trayItemForDesktopId(entry ? entry.id : pinId, entry ? entry.name : "")
+    return !!item
   }
 
   function prettyPinName(pinId) {
@@ -265,6 +358,7 @@ Item {
 
   function launchDesktop(entryId, name) {
     if (!entryId) return
+    root.recordLaunch(entryId)
     var lib = root.shell && root.shell.appLibrary
     if (lib && typeof lib.launch === "function") {
       lib.launch(entryId, name)
@@ -288,6 +382,7 @@ Item {
 
   function launchPinned(entryId) {
     if (!entryId) return
+    root.recordLaunch(entryId)
     var steamArgv = Compositor.steamLaunchArgv(entryId)
     if (steamArgv) {
       Util.execArgv(steamArgv)
@@ -471,6 +566,63 @@ Item {
   function applyClients(clients) {
     root.snapshotByAddress = Windows.applySnapshot(clients)
     root.rebuildLiveWindows()
+    root.scheduleProcInfo()
+  }
+
+  // --- procInfo scanner: one bash pass over live window PIDs. Cheap
+  // (<20 pids, debounced) and race-safe: vanished PIDs just yield blanks.
+  function procInfoScanCommand() {
+    var pids = []
+    var seen = {}
+    for (var addr in root.snapshotByAddress) {
+      var pid = Number(root.snapshotByAddress[addr].pid || 0)
+      if (pid > 0 && !seen[pid]) {
+        seen[pid] = true
+        pids.push(pid)
+      }
+    }
+    if (pids.length === 0) return ""
+    var list = pids.join(" ")
+    return [
+      'for pid in ' + list + '; do',
+      '  [ -d /proc/$pid ] || continue;',
+      '  gio=$(tr "\\0" "\\n" < /proc/$pid/environ 2>/dev/null | grep -E "^GIO_LAUNCHED_DESKTOP_FILE=" | head -n1 | cut -d= -f2-);',
+      '  gioid=$(basename "$gio" .desktop 2>/dev/null);',
+      '  exe=$(readlink /proc/$pid/exe 2>/dev/null); exeb=$(basename "$exe");',
+      '  cmd=$(tr "\\0" " " < /proc/$pid/cmdline 2>/dev/null | head -c 500);',
+      '  earg=$(echo "$cmd" | sed -n "s/.* -e \\([^ ]*\\).*/\\1/p" | head -n1); eargb=$(basename "$earg");',
+      '  kids=$(ps --ppid $pid -o comm= 2>/dev/null | tr "\\n" "," | head -c 200);',
+      '  appurl=$(echo "$cmd" | grep -o -- \'--app=[^ ]*\' | head -n1 | cut -d= -f2-);',
+      '  cmdb=${cmd%% *}; cmdbb=$(basename "$cmdb");',
+      '  echo "$pid|${gioid//|/ }|${exeb//|/ }|${eargb//|/ }|${kids//|/ }|${appurl//|/ }|${cmdbb//|/ }";',
+      'done'
+    ].join(' ')
+  }
+
+  function scheduleProcInfo() {
+    root.pruneLaunchHistory()
+    procInfoDebounce.restart()
+  }
+
+  function runProcInfo() {
+    if (procInfoScan.running) {
+      root.procInfoPending = true
+      return
+    }
+    var cmd = root.procInfoScanCommand()
+    if (!cmd) return
+    root.procInfoPending = false
+    procInfoScan.command = ["bash", "-c", cmd]
+    procInfoScan.running = true
+  }
+
+  function applyProcInfoLine(line) {
+    var info = Proc.parseProcLine(line)
+    if (!info || !info.pid) return
+    var next = {}
+    for (var k in root.procInfoByPid) next[k] = root.procInfoByPid[k]
+    next[info.pid] = info
+    root.procInfoByPid = next
   }
 
   function rebuildLiveWindows() {
@@ -531,6 +683,11 @@ Item {
       entryForId: root.entryForId,
       windowPinId: root.windowPinId,
       normalizedAddress: root.normalizedAddress,
+      trayActiveFor: root.trayActiveFor,
+      trayItemForId: function(pinId) {
+        var entry = pinId ? root.entryForId(pinId) : null
+        return root.trayItemForDesktopId(entry ? entry.id : pinId, entry ? entry.name : "")
+      },
       isPseudo: function(w) { return !!w && root.pseudoByAddress[root.normalizedAddress(w)] === w }
     })
     if (next.sig === root.dockCache.sig && root.dockCache.entries.length === next.entries.length)
@@ -657,6 +814,46 @@ Item {
     repeat: true
     running: true
     onTriggered: root.scheduleSnapshot()
+  }
+
+  Process {
+    id: procInfoScan
+    stdout: SplitParser {
+      id: procInfoOutput
+      onRead: function(line) { root.applyProcInfoLine(line) }
+    }
+    onRunningChanged: {
+      if (!running) {
+        // Drop facts for vanished PIDs so stale GIO never wins.
+        var alive = {}
+        for (var addr in root.snapshotByAddress) {
+          var pid = Number(root.snapshotByAddress[addr].pid || 0)
+          if (pid > 0) alive[pid] = true
+        }
+        var next = {}
+        var changed = false
+        for (var k in root.procInfoByPid) {
+          if (alive[k]) next[k] = root.procInfoByPid[k]
+          else changed = true
+        }
+        if (changed) root.procInfoByPid = next
+        root.identityGeneration += 1
+        root.identityCache = ({})
+        root.refreshDock()
+        if (root.procInfoPending) root.runProcInfo()
+      }
+    }
+  }
+
+  Timer {
+    id: procInfoDebounce
+    interval: 800
+    onTriggered: root.runProcInfo()
+  }
+
+  Connections {
+    target: SystemTray.items
+    function onValuesChanged() { root.refreshDock() }
   }
 
   Process {

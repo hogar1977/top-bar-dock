@@ -67,11 +67,207 @@ function isGenericRunnerClass(candidate) {
   return c === "steam_proton" || c === "proton" || c === "wine" || c === "wine64" || c === "wine-preloader"
 }
 
+function procInfoFor(ctx, toplevel) {
+  if (!ctx || !ctx.procInfoByPid) return null
+  var addr = normalizedAddress(toplevel)
+  var snap = addr && ctx.snapshotByAddress ? ctx.snapshotByAddress[addr] : null
+  var pid = snap ? Number(snap.pid || 0) : 0
+  if (!pid) return null
+  return ctx.procInfoByPid[pid] || null
+}
+
+// Layer 1: GIO_LAUNCHED_DESKTOP_FILE — ground truth for gtk-launch paths
+// (menu + dock launches). gioId is the desktop id without ".desktop".
+function gioEntry(ctx, info) {
+  if (!info || !info.gioId) return null
+  var desktop = ctx.desktop
+  var direct = desktop.byId(info.gioId)
+  if (direct) return direct
+  return heuristicEntryFor(ctx, info.gioId)
+}
+
+// Layer 3: exact id / StartupWMClass match, no scoring. Catches Stremio
+// ("Stremio" class vs "stremio" file) without fuzzy weights.
+function exactEntry(ctx, candidates) {
+  var desktop = ctx.desktop
+  for (var i = 0; i < candidates.length; i++) {
+    var c = String(candidates[i] || "").trim()
+    if (!c) continue
+    var direct = desktop.byId(c)
+    if (direct) return direct
+    var lower = desktop.byId(c.toLowerCase())
+    if (lower) return lower
+  }
+  var index = ctx.entryIndex
+  if (index) {
+    for (var ci = 0; ci < candidates.length; ci++) {
+      var norm = normalizedText(candidates[ci])
+      if (!norm) continue
+      for (var j = 0; j < index.length; j++) {
+        if (index[j].startupClassText && index[j].startupClassText === norm) return index[j].entry
+        if (index[j].idText === norm) return index[j].entry
+      }
+    }
+  }
+  return null
+}
+
+// Layer 2: terminal foreground child. Windows sharing one terminal class
+// (org.omarchy.agent, ghostty, ...) resolve to the child's own entry, so
+// opencode/gemini/plain-shell never collide. Generic: first child name with
+// its own desktop entry wins; shell-only terminals fall through.
+function terminalChildEntry(ctx, info, candidates) {
+  var proc = ctx.proc || null
+  if (!proc || !info) return null
+  if (!proc.isTerminalLike(info, candidates)) return null
+  var names = proc.terminalChildCandidates(info)
+  for (var i = 0; i < names.length; i++) {
+    var entry = exactEntry(ctx, [names[i]])
+    if (entry) return { name: names[i], entry: entry }
+    var viaToken = heuristicEntryFor(ctx, names[i])
+    if (viaToken) return { name: names[i], entry: viaToken }
+  }
+  return null
+}
+
+function terminalChildName(ctx, toplevel) {
+  var proc = ctx.proc || null
+  if (!proc) return ""
+  var info = procInfoFor(ctx, toplevel)
+  if (!info || !proc.isTerminalLike(info, windowIdentityCandidates(ctx, toplevel))) return ""
+  var names = proc.terminalChildCandidates(info)
+  return names.length > 0 ? names[0] : ""
+}
+
+// Recent dock/menu launch tiebreak (GIO covers gtk-launch; this covers
+// wrapper launches with no GIO var). Only used when exact layers miss.
+function launchEntry(ctx, candidates) {
+  var hist = ctx.launchHistory
+  if (!hist || hist.length === 0) return null
+  var now = Date.now()
+  for (var h = hist.length - 1; h >= 0; h--) {
+    if (now - Number(hist[h].ts || 0) > 30000) continue
+    var id = String(hist[h].id || "")
+    if (!id) continue
+    for (var i = 0; i < candidates.length; i++) {
+      if (String(candidates[i] || "").toLowerCase() === id.toLowerCase()) {
+        var e = exactEntry(ctx, [id]) || heuristicEntryFor(ctx, id)
+        if (e) return e
+      }
+    }
+  }
+  return null
+}
+
+// Webapp URL exact: --app=<url> in the window's cmdline vs Exec= URL.
+// Deterministic replacement for the old domain-score bonus path.
+function urlEntry(ctx, info) {
+  if (!info || !info.appUrl) return null
+  var proc = ctx.proc || null
+  var domain = proc ? proc.domainOf(info.appUrl) : ""
+  if (!domain) return null
+  var index = ctx.entryIndex
+  if (!index) return null
+  for (var j = 0; j < index.length; j++) {
+    var execRaw = String(index[j].entry && index[j].entry.execString || "").toLowerCase()
+    if (execRaw.indexOf(domain) === -1) continue
+    var idLower = String(index[j].entry.id || "").toLowerCase()
+    var scLower = String(index[j].entry.startupClass || "").toLowerCase()
+    if (idLower.indexOf(domain.split(".")[0]) !== -1 || scLower.indexOf(domain.split(".")[0]) !== -1) {
+      return index[j].entry
+    }
+  }
+  return null
+}
+
+// Chromium CRX exact (COSMIC-style): 32-char [a-p] PWA id in app_id,
+// matched against Exec --app-id= / StartupWMClass crx_ / Icon.
+function crxEntry(ctx, candidates, info) {
+  var proc = ctx.proc || null
+  if (!proc) return null
+  var crx = ""
+  for (var i = 0; i < candidates.length && !crx; i++) {
+    crx = proc.extractCrxId(candidates[i])
+  }
+  if (!crx && info) {
+    crx = proc.extractCrxId(info.exeBase) || proc.extractCrxId(info.cmdBase)
+  }
+  if (!crx) return null
+  var index = ctx.entryIndex
+  if (!index) return null
+  for (var j = 0; j < index.length; j++) {
+    var e = index[j].entry
+    var exec = String(e.execString || "")
+    var wm = String(e.startupClass || "")
+    var icon = String(e.icon || "")
+    if (exec.indexOf("--app-id=" + crx) !== -1) return e
+    if (wm.toLowerCase() === ("crx_" + crx).toLowerCase()) return e
+    if (icon.toLowerCase().indexOf(crx) !== -1) return e
+  }
+  return null
+}
+
+function execBasenameEntry(ctx, candidates, info) {
+  var proc = ctx.proc || null
+  if (!proc) return null
+  var names = []
+  for (var i = 0; i < candidates.length; i++) {
+    var n = proc.basenameOf(candidates[i])
+    if (n && names.indexOf(n) === -1) names.push(n)
+  }
+  if (info) {
+    if (info.exeBase) names.push(String(info.exeBase).toLowerCase())
+    if (info.cmdBase) names.push(String(info.cmdBase).toLowerCase())
+  }
+  var index = ctx.entryIndex
+  if (!index || names.length === 0) return null
+  for (var j = 0; j < index.length; j++) {
+    var exec = String(index[j].entry.execString || "")
+    var first = exec.split(/\s+/).filter(function(t) { return t.length > 0 })[0] || ""
+    var base = proc.basenameOf(first).replace(/\.[a-z0-9]+$/, "")
+    if (!base) continue
+    for (var k = 0; k < names.length; k++) {
+      var cand = names[k].replace(/\.[a-z0-9]+$/, "")
+      if (cand && cand === base) return index[j].entry
+    }
+  }
+  return null
+}
+
+// Proton/Wine exact (COSMIC-style): steam_app_default or *.exe app_id only
+// matches a same-titled entry (Game-gated for proton). No fuzzy scoring.
+function protonWineEntry(ctx, candidates, toplevel) {
+  var isProton = false
+  var isWine = false
+  for (var i = 0; i < candidates.length; i++) {
+    var c = String(candidates[i] || "")
+    if (c === "steam_app_default") isProton = true
+    if (/\.exe$/i.test(c)) isWine = true
+  }
+  if (!isProton && !isWine) return null
+  var title = String(toplevel && toplevel.title ? toplevel.title : "").trim()
+  if (!title) return null
+  var index = ctx.entryIndex
+  if (!index) return null
+  for (var j = 0; j < index.length; j++) {
+    var e = index[j].entry
+    if (String(e.name || "") !== title) continue
+    if (isProton) {
+      var cats = String(e.categories || "")
+      if (cats.toLowerCase().indexOf("game") === -1) continue
+    }
+    return e
+  }
+  return null
+}
+
 function computeRecord(ctx, toplevel) {
   var candidates = windowIdentityCandidates(ctx, toplevel)
   var steamAppId = steamAppIdFromCandidates(candidates)
   var steamSurface = steamSurfaceId(toplevel)
-  var entry = computeDesktopEntry(ctx, toplevel, candidates, steamAppId)
+  var info = procInfoFor(ctx, toplevel)
+  var child = terminalChildEntry(ctx, info, candidates)
+  var entry = computeDesktopEntry(ctx, toplevel, candidates, steamAppId, info, child)
   var pinId = ""
   if (steamAppId) {
     pinId = entry && entry.id ? entry.id : "steam-app-" + steamAppId
@@ -94,7 +290,9 @@ function computeRecord(ctx, toplevel) {
     entry: entry,
     pinId: pinId,
     steamAppId: steamAppId,
-    steamSurface: steamSurface
+    steamSurface: steamSurface,
+    childName: child ? child.name : "",
+    gioId: info ? (info.gioId || "") : ""
   }
 }
 
@@ -257,13 +455,37 @@ function looksLikeWebappClass(candidate) {
   return /\.webview$/i.test(c)
 }
 
-function computeDesktopEntry(ctx, toplevel, candidates, appid) {
+function computeDesktopEntry(ctx, toplevel, candidates, appid, info, child) {
   if (appid) {
     var appEntry = entryForAppId(ctx, appid)
     if (appEntry) return appEntry
     return null
   }
   var desktop = ctx.desktop
+  // Layer 1: GIO ground truth (gtk-launch paths: menu + dock launches).
+  var gio = gioEntry(ctx, info)
+  if (gio) return gio
+  // Layer 2: terminal foreground child (shared agent/terminal classes).
+  if (child && child.entry) return child.entry
+  // Layer 3: exact id / StartupWMClass (Stremio, case-insensitive).
+  var exact = exactEntry(ctx, candidates)
+  if (exact) return exact
+  // Layer 4: recent dock launch tiebreak (wrapper launches without GIO).
+  var launched = launchEntry(ctx, candidates)
+  if (launched) return launched
+  // Layer 5: webapp URL / Chromium CRX exact.
+  var urlHit = urlEntry(ctx, info)
+  if (urlHit) return urlHit
+  var crxHit = crxEntry(ctx, candidates, info)
+  if (crxHit) return crxHit
+  // Layer 6: exec basename exact (vmware-style).
+  var execHit = execBasenameEntry(ctx, candidates, info)
+  if (execHit) return execHit
+  // Layer 7: Proton (*default) / Wine (*.exe) title-exact, Game-gated.
+  var pwHit = protonWineEntry(ctx, candidates, toplevel)
+  if (pwHit) return pwHit
+  // Layer 8 (fallback): previous fuzzy chain. Kept so nothing resolves
+  // worse than before while procInfo is missing/stale.
   var filteredCandidates = candidates.filter(function(c) {
     return !looksLikeWebappClass(c) && !isGenericRunnerClass(c)
   })
@@ -328,7 +550,14 @@ function pinMatchesWindow(ctx, isRelevant, pinId, toplevel) {
     return false
   }
   if (low.indexOf("steam-") === 0) return low === windowPinId(ctx, toplevel)
-  var entry = desktopEntry(ctx, toplevel)
+  // Terminal-child gate: a window running a resolved foreground child only
+  // ever matches that child's pin — never the shared terminal/agent class.
+  // This generalizes the old opencode collision fix to every TUI tool.
+  var rec = cachedRecord(ctx, toplevel)
+  if (rec && rec.childName && rec.entry && rec.entry.id) {
+    return rec.entry.id.toLowerCase() === low
+  }
+  var entry = rec ? rec.entry : desktopEntry(ctx, toplevel)
   if (entry && entry.id && entry.id.toLowerCase() === low) return true
   if (entry && entry.name && entry.name.toLowerCase() === low) return true
   var winPin = windowPinId(ctx, toplevel)
