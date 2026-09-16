@@ -855,7 +855,7 @@ BarWidget {
               visible: !modelData.isSeparator
               anchors.fill: parent
               radius: Style.space(4)
-              color: trayRowHover.containsMouse && modelData.enabled
+              color: trayRowMouse.containsMouse && modelData.enabled
                 ? Util.alpha(root.bar ? root.bar.barForeground : Color.foreground, 0.12) : "transparent"
             }
 
@@ -912,13 +912,17 @@ BarWidget {
               font.pixelSize: Style.font.bodySmall
             }
 
-            HoverHandler { id: trayRowHover }
-
-            TapHandler {
-              onTapped: {
+            MouseArea {
+              id: trayRowMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              enabled: !trayRow.modelData.isSeparator && trayRow.modelData.enabled
+              cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+              onClicked: {
                 if (root.menuLevelSettling) return
-                if (!trayRow.modelData.enabled || trayRow.modelData.isSeparator) return
                 if (trayRow.modelData.hasChildren) {
+                  // Reset scroll BEFORE swapping the model: the swap destroys
+                  // this delegate synchronously and ids stop resolving after.
                   menuFlick.contentY = 0
                   root.enterTraySubmenu(trayRow.modelData, trayRow.rowText)
                 } else {
