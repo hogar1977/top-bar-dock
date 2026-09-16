@@ -101,6 +101,11 @@ Built as a standalone dock widget from the dock half of [OmaHarbor](https://gith
 
 ## Changelog
 
+### 1.3.1
+
+- Steam client windows (Store, Friends & Chat, Settings) no longer collapse under a game chip when Steam itself was started via a game shortcut — single-instance Steam used to propagate that game's desktop file to every child window
+- Native Steam games (e.g. Tabletop Simulator) no longer group under the wrong game chip for the same reason; Steam game identity is now only trusted with a matching App ID
+
 ### 1.3.0
 
 - Running apps are now matched to their pins more reliably, so the right icon lights up for the right app — including terminal tools that share a single window

@@ -78,12 +78,67 @@ function procInfoFor(ctx, toplevel) {
 
 // Layer 1: GIO_LAUNCHED_DESKTOP_FILE — ground truth for gtk-launch paths
 // (menu + dock launches). gioId is the desktop id without ".desktop".
-function gioEntry(ctx, info) {
+// Steam guard: Steam is single-instance, so every child (client
+// steamwebhelper, native games like Tabletop Simulator.x86_64, Proton
+// helpers) inherits the *first-launch* desktop file. When Steam was started
+// via a game file (Exec=steam steam://rungameid/<id>), Store/Friends carry
+// gioId="<Game>.desktop" and Tabletop carries AoE's gioId — trusting it
+// collapses Store+Friends+Tabletop under one game chip. Steam game-GIO is
+// therefore trusted only with a matching steam_app_<id> candidate (appid
+// windows return before this layer anyway); steam-client GIO only for exact
+// "steam" windows. Everything else falls through to exact/scoring/title
+// layers, which resolve Tabletop/Steam/Proton correctly. Non-Steam GIO
+// (Stremio, terminals, webapps) is untouched.
+function rungameIdOfEntry(entry) {
+  var m = String(entry && entry.execString || "").match(/rungameid[\s\/]+(\d+)/i)
+  return m ? m[1] : ""
+}
+
+function isSteamGameEntry(entry) {
+  return rungameIdOfEntry(entry) !== ""
+}
+
+function isSteamClientEntry(entry) {
+  if (!entry) return false
+  if (String(entry.id || "").toLowerCase() === "steam") return true
+  var first = String(entry.execString || "").split(/\s+/).filter(function(t) { return t.length > 0 })[0] || ""
+  var base = first.slice(first.lastIndexOf("/") + 1).toLowerCase()
+  return base === "steam" && rungameIdOfEntry(entry) === ""
+}
+
+function isSteamClientCandidates(candidates) {
+  for (var i = 0; i < (candidates || []).length; i++) {
+    if (String(candidates[i] || "").toLowerCase() === "steam") return true
+  }
+  return false
+}
+
+function steamAppIdMatchesEntry(candidates, rungameid) {
+  if (!rungameid) return false
+  for (var i = 0; i < (candidates || []).length; i++) {
+    var m = String(candidates[i] || "").trim().match(/^steam[_ -]?app[_ -]?(\d+)$/i)
+    if (m && m[1] === rungameid) return true
+  }
+  return false
+}
+
+function gioEntry(ctx, info, candidates) {
   if (!info || !info.gioId) return null
   var desktop = ctx.desktop
   var direct = desktop.byId(info.gioId)
-  if (direct) return direct
-  return heuristicEntryFor(ctx, info.gioId)
+  if (direct) return checkSteamGio(direct, candidates)
+  return checkSteamGio(heuristicEntryFor(ctx, info.gioId), candidates)
+}
+
+function checkSteamGio(entry, candidates) {
+  if (!entry) return null
+  if (isSteamGameEntry(entry)) {
+    return steamAppIdMatchesEntry(candidates, rungameIdOfEntry(entry)) ? entry : null
+  }
+  if (isSteamClientEntry(entry)) {
+    return isSteamClientCandidates(candidates) ? entry : null
+  }
+  return entry
 }
 
 // Layer 3: exact id / StartupWMClass match, no scoring. Catches Stremio
@@ -463,7 +518,7 @@ function computeDesktopEntry(ctx, toplevel, candidates, appid, info, child) {
   }
   var desktop = ctx.desktop
   // Layer 1: GIO ground truth (gtk-launch paths: menu + dock launches).
-  var gio = gioEntry(ctx, info)
+  var gio = gioEntry(ctx, info, candidates)
   if (gio) return gio
   // Layer 2: terminal foreground child (shared agent/terminal classes).
   if (child && child.entry) return child.entry
