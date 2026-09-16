@@ -101,6 +101,11 @@ Built as a standalone dock widget from the dock half of [OmaHarbor](https://gith
 
 ## Changelog
 
+### 1.3.0
+
+- Running apps are now matched to their pins more reliably, so the right icon lights up for the right app — including terminal tools that share a single window
+- Right-clicking a pinned app now also shows that app's background menu items (for example Steam, chat or VPN apps) whenever the app provides them, so there is no need to hunt for its tray icon
+
 ### 1.2.1
 
 - Steam-related app recognition is now more accurate
