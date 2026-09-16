@@ -48,7 +48,7 @@ function serializePinned(ids, meta) {
 
 function isGenericClientId(id) {
   var low = String(id || "").toLowerCase()
-  return low === "steam" || low === "vivaldi-stable"
+  return low === "steam" || low === "vivaldi-stable" || low === "com.usebottles.bottles"
 }
 
 function shouldUpgradePin(fromId, toId) {

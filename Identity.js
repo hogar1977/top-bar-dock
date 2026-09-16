@@ -337,6 +337,8 @@ function pinMatchesWindow(ctx, isRelevant, pinId, toplevel) {
   for (var i = 0; i < candidates.length; i++) {
     if (!isGenericRunnerClass(candidates[i]) && candidates[i].toLowerCase() === low) return true
   }
+  var isBottlesAppPin = low.indexOf("com.usebottles.bottles.app_") === 0
+  if (isBottlesAppPin) return false
   var pinTokens = meaningfulTokens(pinId)
   if (pinTokens.length) {
     var shared = {}
