@@ -37,9 +37,12 @@ function windowFocusRequest(toplevel) {
 
 function launchExecCmd(rawExec) {
   if (!rawExec) return ""
-  return String(rawExec).replace(/%%/g, "\u0000")
+  var raw = String(rawExec)
+  if (raw.indexOf("\n") !== -1 || raw.indexOf("\r") !== -1 || raw.indexOf("\0") !== -1)
+    return ""
+  return raw.replace(/%%/g, "\u0001")
     .replace(/%[UuFfDdNniIcCkKvm]/g, "")
-    .replace(/\u0000/g, "%")
+    .replace(/\u0001/g, "%")
     .replace(/\s{2,}/g, " ")
     .trim()
 }

@@ -97,9 +97,13 @@ Built as a standalone dock widget from the dock half of [OmaHarbor](https://gith
 1. **Smarter app identity (Web-apps & Steam)** — a layered identity engine with domain-bonus scoring resolves web-app windows (e.g. `vivaldi-…photocrowd…`) to their own web-app desktop entry instead of the parent browser. Dedicated Steam integration matches games by App ID/title tokens and launches `steam-app-<id>` pins via `steam://rungameid`.
 2. **Per-app window grouping** — multiple windows of the same app merge into a single chip featuring a multi-tile live preview grid, per-window Focus and Close actions, and a "Close all instances" option (OmaHarbor creates a separate chip per window with single previews).
 3. **Direct on-bar pin reordering** — middle-click + drag pinned chips directly on the bar with a visual drop indicator, or use right-click `Move left` / `Move right` menu actions, replacing OmaHarbor's separate hamburger dock-menu popup.
-4. **Compositor gap preservation** — reads and caches your live `general:gaps_out` and `gaps_in` values (including asymmetric per-edge gaps) and restores them across maximize/restore/minimize cycles, rather than snapping windows to zero gaps or hardcoded 10/5 fallbacks.
+4. **Leaves compositor gaps alone** — minimize and restore never rewrite `general:gaps_out` / `gaps_in`, so your Hyprland spacing stays as you set it.
 
 ## Changelog
+
+### 1.3.2
+
+- Pin files are opened without following symlinks, without blocking on a FIFO or device, and with a 64 KiB cap — a replaced file can no longer stall or bloat the bar
 
 ### 1.3.1
 

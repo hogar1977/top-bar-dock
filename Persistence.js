@@ -1,5 +1,25 @@
 // Pin file parse/serialize. Accepts v1 string arrays and v2 {id,kind,label} objects.
 
+var MAX_PINS = 128
+var MAX_ID_LEN = 256
+var MAX_LABEL_LEN = 128
+
+function acceptablePinId(id) {
+  var s = String(id || "")
+  if (!s || s.length > MAX_ID_LEN) return false
+  if (s.indexOf("/") !== -1 || s.indexOf("\\") !== -1) return false
+  if (s.indexOf("\0") !== -1 || s.indexOf("\n") !== -1 || s.indexOf("\r") !== -1) return false
+  if (s.indexOf("..") !== -1) return false
+  return true
+}
+
+function clippedLabel(label) {
+  var s = String(label || "")
+  if (s.indexOf("\0") !== -1 || s.indexOf("\n") !== -1 || s.indexOf("\r") !== -1) return ""
+  if (s.length > MAX_LABEL_LEN) return s.substring(0, MAX_LABEL_LEN)
+  return s
+}
+
 function parsePinned(content) {
   var ids = []
   var meta = {}
@@ -7,17 +27,17 @@ function parsePinned(content) {
     var parsed = JSON.parse(String(content || "{}"))
     var raw = Array.isArray(parsed) ? parsed : parsed.pinned
     if (!Array.isArray(raw)) return { ids: ids, meta: meta }
-    for (var i = 0; i < raw.length; i++) {
+    for (var i = 0; i < raw.length && ids.length < MAX_PINS; i++) {
       var item = raw[i]
-      if (typeof item === "string" && item) {
+      if (typeof item === "string" && acceptablePinId(item)) {
         ids.push(item)
         continue
       }
-      if (item && typeof item === "object" && typeof item.id === "string" && item.id) {
+      if (item && typeof item === "object" && typeof item.id === "string" && acceptablePinId(item.id)) {
         ids.push(item.id)
         meta[item.id] = {
-          kind: typeof item.kind === "string" ? item.kind : "",
-          label: typeof item.label === "string" ? item.label : ""
+          kind: typeof item.kind === "string" ? item.kind.substring(0, 32) : "",
+          label: clippedLabel(item.label)
         }
       }
     }
@@ -30,9 +50,9 @@ function parsePinned(content) {
 function serializePinned(ids, meta) {
   var out = []
   var table = meta || {}
-  for (var i = 0; i < (ids ? ids.length : 0); i++) {
+  for (var i = 0; i < (ids ? ids.length : 0) && out.length < MAX_PINS; i++) {
     var id = ids[i]
-    if (!id) continue
+    if (!acceptablePinId(id)) continue
     var m = table[id]
     if (m && (m.kind || m.label)) {
       var obj = { id: id }

@@ -28,6 +28,25 @@ Item {
   readonly property string stateDir: stateHome + "/omarchy/top-bar-dock"
   readonly property string pinnedFilePath: stateDir + "/pinned.json"
   readonly property string legacyPinnedPath: home + "/.config/omarchy/plugins/io.github.hogar1977.top-bar-dock/pinned.json"
+  readonly property int pinFileMaxBytes: 65536
+  readonly property int snapshotMaxBytes: 1048576
+  readonly property int procInfoMaxPids: 64
+  // /proc/environ and cmdline are special files: cap each read and never
+  // interpolate PIDs into the script body.
+  readonly property string procInfoScript:
+      'for pid in "$@"; do\n'
+    + '  case "$pid" in ""|*[!0-9]*) continue ;; esac\n'
+    + '  [ -d "/proc/$pid" ] || continue\n'
+    + '  gio=$(timeout 1 head -c 8192 "/proc/$pid/environ" 2>/dev/null | tr "\\0" "\\n" | grep -E "^GIO_LAUNCHED_DESKTOP_FILE=" | head -n1 | cut -d= -f2-)\n'
+    + '  gioid=$(basename "$gio" .desktop 2>/dev/null)\n'
+    + '  exe=$(timeout 1 readlink "/proc/$pid/exe" 2>/dev/null); exeb=$(basename "$exe")\n'
+    + '  cmd=$(timeout 1 head -c 512 "/proc/$pid/cmdline" 2>/dev/null | tr "\\0" " ")\n'
+    + '  earg=$(printf "%s\\n" "$cmd" | sed -n "s/.* -e \\([^ ]*\\).*/\\1/p" | head -n1); eargb=$(basename "$earg")\n'
+    + '  kids=$(timeout 1 ps --ppid "$pid" -o comm= 2>/dev/null | tr "\\n" "," | head -c 200)\n'
+    + '  appurl=$(printf "%s\\n" "$cmd" | grep -o -- "--app=[^ ]*" | head -n1 | cut -d= -f2-)\n'
+    + '  cmdb=${cmd%% *}; cmdbb=$(basename "$cmdb")\n'
+    + '  echo "$pid|${gioid//|/ }|${exeb//|/ }|${eargb//|/ }|${kids//|/ }|${appurl//|/ }|${cmdbb//|/ }"\n'
+    + 'done\n'
 
   readonly property var taskbarWindows: Hyprland.toplevels.values
   readonly property var activeWindow: Hyprland.activeToplevel
@@ -59,6 +78,8 @@ Item {
   property bool refreshPending: false
   property bool migratedLegacy: false
   property bool persistReady: false
+  property string pinReadKind: ""
+  property string pendingPinWrite: ""
   property bool upgradingPins: false
   // Prototype: per-PID process facts for exact identity (GIO file, exe,
   // terminal -e arg, children, --app= URL). Filled by procInfoScan.
@@ -396,9 +417,47 @@ Item {
     return !!entryId && root.pinnedIds.indexOf(entryId) !== -1
   }
 
+  function pinfileHelper() {
+    var s = String(Qt.resolvedUrl("pinfile.py") || "")
+    if (s.indexOf("file://") === 0)
+      s = decodeURIComponent(s.substring(7))
+    return s
+  }
+
   function persistPins() {
     if (!root.persistReady) return
-    pinnedFile.setText(Persistence.serializePinned(root.pinnedIds, root.pinMeta))
+    var text = Persistence.serializePinned(root.pinnedIds, root.pinMeta)
+    if (pinWriteProc.running) {
+      root.pendingPinWrite = text
+      return
+    }
+    root.pendingPinWrite = ""
+    pinWriteProc.command = [
+      "/usr/bin/timeout", "3", "/usr/bin/python3", root.pinfileHelper(),
+      "write", root.pinnedFilePath, String(root.pinFileMaxBytes), text
+    ]
+    pinWriteProc.running = true
+  }
+
+  function startPinRead(path, kind) {
+    if (!path || pinReadProc.running) return
+    root.pinReadKind = kind
+    pinReadProc.command = [
+      "/usr/bin/timeout", "3", "/usr/bin/python3", root.pinfileHelper(),
+      "read", path, String(root.pinFileMaxBytes)
+    ]
+    pinReadProc.running = true
+  }
+
+  function finishPinReadFailed() {
+    if (root.pinReadKind === "xdg" && !root.migratedLegacy) {
+      root.migratedLegacy = true
+      Qt.callLater(function() { root.startPinRead(root.legacyPinnedPath, "legacy") })
+      return
+    }
+    root.persistReady = true
+    root.pinnedIds = []
+    root.pinMeta = ({})
   }
 
   function applyParsedPins(parsed) {
@@ -408,7 +467,11 @@ Item {
   }
 
   function writePinned(list) {
-    root.pinnedIds = list
+    var next = []
+    for (var i = 0; i < (list ? list.length : 0) && next.length < 128; i++) {
+      if (Persistence.acceptablePinId(list[i])) next.push(list[i])
+    }
+    root.pinnedIds = next
     root.persistPins()
     root.refreshDock()
   }
@@ -571,32 +634,22 @@ Item {
 
   // --- procInfo scanner: one bash pass over live window PIDs. Cheap
   // (<20 pids, debounced) and race-safe: vanished PIDs just yield blanks.
-  function procInfoScanCommand() {
+  function procInfoScanArgv() {
     var pids = []
     var seen = {}
     for (var addr in root.snapshotByAddress) {
       var pid = Number(root.snapshotByAddress[addr].pid || 0)
-      if (pid > 0 && !seen[pid]) {
+      if (pid > 0 && pid === Math.floor(pid) && !seen[pid]) {
         seen[pid] = true
-        pids.push(pid)
+        pids.push(String(pid))
+        if (pids.length >= root.procInfoMaxPids) break
       }
     }
-    if (pids.length === 0) return ""
-    var list = pids.join(" ")
+    if (pids.length === 0) return null
     return [
-      'for pid in ' + list + '; do',
-      '  [ -d /proc/$pid ] || continue;',
-      '  gio=$(tr "\\0" "\\n" < /proc/$pid/environ 2>/dev/null | grep -E "^GIO_LAUNCHED_DESKTOP_FILE=" | head -n1 | cut -d= -f2-);',
-      '  gioid=$(basename "$gio" .desktop 2>/dev/null);',
-      '  exe=$(readlink /proc/$pid/exe 2>/dev/null); exeb=$(basename "$exe");',
-      '  cmd=$(tr "\\0" " " < /proc/$pid/cmdline 2>/dev/null | head -c 500);',
-      '  earg=$(echo "$cmd" | sed -n "s/.* -e \\([^ ]*\\).*/\\1/p" | head -n1); eargb=$(basename "$earg");',
-      '  kids=$(ps --ppid $pid -o comm= 2>/dev/null | tr "\\n" "," | head -c 200);',
-      '  appurl=$(echo "$cmd" | grep -o -- \'--app=[^ ]*\' | head -n1 | cut -d= -f2-);',
-      '  cmdb=${cmd%% *}; cmdbb=$(basename "$cmdb");',
-      '  echo "$pid|${gioid//|/ }|${exeb//|/ }|${eargb//|/ }|${kids//|/ }|${appurl//|/ }|${cmdbb//|/ }";',
-      'done'
-    ].join(' ')
+      "/usr/bin/timeout", "3", "/usr/bin/bash", "--noprofile", "--norc", "-c",
+      root.procInfoScript, "proc-info"
+    ].concat(pids)
   }
 
   function scheduleProcInfo() {
@@ -609,10 +662,10 @@ Item {
       root.procInfoPending = true
       return
     }
-    var cmd = root.procInfoScanCommand()
-    if (!cmd) return
+    var argv = root.procInfoScanArgv()
+    if (!argv) return
     root.procInfoPending = false
-    procInfoScan.command = ["bash", "-c", cmd]
+    procInfoScan.command = argv
     procInfoScan.running = true
   }
 
@@ -730,43 +783,35 @@ Item {
 
   onTaskbarWindowsChanged: root.rebuildLiveWindows()
 
-  FileView {
-    id: pinnedFile
-    path: ""
-    watchChanges: true
-    atomicWrites: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: {
-      root.persistReady = true
-      root.applyParsedPins(Persistence.parsePinned(text()))
-    }
-    onLoadFailed: {
-      if (!root.migratedLegacy) {
-        root.migratedLegacy = true
-        legacyPinnedFile.reload()
+  Process {
+    id: pinReadProc
+    stdout: StdioCollector { id: pinReadOut; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        root.finishPinReadFailed()
         return
       }
+      var raw = String(pinReadOut.text || "")
+      if (raw.length > root.pinFileMaxBytes)
+        raw = raw.substring(0, root.pinFileMaxBytes)
+      root.applyParsedPins(Persistence.parsePinned(raw))
       root.persistReady = true
-      root.pinnedIds = []
-      root.pinMeta = ({})
+      if (root.pinReadKind === "legacy") root.persistPins()
     }
   }
 
-  FileView {
-    id: legacyPinnedFile
-    path: root.legacyPinnedPath
-    watchChanges: false
-    printErrors: false
-    onLoaded: {
-      root.applyParsedPins(Persistence.parsePinned(text()))
-      root.persistReady = true
-      root.persistPins()
-    }
-    onLoadFailed: {
-      root.persistReady = true
-      root.pinnedIds = []
-      root.pinMeta = ({})
+  Process {
+    id: pinWriteProc
+    onExited: {
+      if (root.pendingPinWrite) {
+        var text = root.pendingPinWrite
+        root.pendingPinWrite = ""
+        pinWriteProc.command = [
+          "/usr/bin/timeout", "3", "/usr/bin/python3", root.pinfileHelper(),
+          "write", root.pinnedFilePath, String(root.pinFileMaxBytes), text
+        ]
+        pinWriteProc.running = true
+      }
     }
   }
 
@@ -784,10 +829,13 @@ Item {
     }
     onExited: function(exitCode) {
       if (exitCode === 0 && snapshotOutput.text) {
-        try {
-          root.applyClients(JSON.parse(snapshotOutput.text))
-        } catch (err) {
-          snapshotOutput.text = ""
+        var raw = String(snapshotOutput.text || "")
+        snapshotOutput.text = ""
+        if (raw.length > 0 && raw.length <= root.snapshotMaxBytes) {
+          try {
+            root.applyClients(JSON.parse(raw))
+          } catch (err) {
+          }
         }
       }
     }
@@ -858,10 +906,9 @@ Item {
 
   Process {
     id: mkdirProc
-    command: ["mkdir", "-p", root.stateDir]
+    command: ["/usr/bin/mkdir", "-p", "-m", "700", root.stateDir]
     onExited: {
-      pinnedFile.path = root.pinnedFilePath
-      pinnedFile.reload()
+      root.startPinRead(root.pinnedFilePath, "xdg")
     }
   }
 
