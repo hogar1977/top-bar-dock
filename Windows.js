@@ -2,8 +2,11 @@
 // shelfWorkspace is always "special:omarchy-minimized".
 
 function normalizedAddress(toplevel) {
-  if (!toplevel || !toplevel.address) return ""
-  var address = String(toplevel.address)
+  if (!toplevel) return ""
+  var address = String(toplevel.address || "")
+  if (!address && toplevel.lastIpcObject)
+    address = String(toplevel.lastIpcObject.address || "")
+  if (!address) return ""
   return address.indexOf("0x") === 0 ? address : "0x" + address
 }
 
@@ -27,9 +30,13 @@ function identitySnapshot(snapshotByAddress, toplevel) {
 function windowClass(snapshotByAddress, toplevel) {
   var ipc = toplevel && toplevel.lastIpcObject
   if (ipc && ipc.class) return String(ipc.class)
+  if (ipc && ipc.initialClass) return String(ipc.initialClass)
+  var wayland = toplevel && toplevel.wayland
+  if (wayland && wayland.appId) return String(wayland.appId)
   var snap = identitySnapshot(snapshotByAddress, toplevel)
   var sipc = snap && snap.lastIpcObject
   if (sipc && sipc.class) return String(sipc.class)
+  if (sipc && sipc.initialClass) return String(sipc.initialClass)
   return ""
 }
 
@@ -126,7 +133,8 @@ function applySnapshot(clients) {
   var byAddr = {}
   for (var i = 0; i < clients.length; i++) {
     var c = clients[i]
-    if (!c || c.mapped !== true) continue
+    if (!c) continue
+    if (c.mapped === false || c.mapped === 0) continue
     var addr = String(c.address || c.unsafeAddress || "")
     if (addr.indexOf("0x") !== 0) addr = "0x" + addr
     if (!addr || addr === "0x") continue
@@ -168,45 +176,48 @@ function sameWindowList(a, b) {
 
 function rebuildLiveWindows(snapshotByAddress, taskbarWindows, liveWindows, pseudoByAddress) {
   var byAddr = snapshotByAddress
-  var hasSnapshot = Object.keys(byAddr).length > 0
   var list = []
-  if (hasSnapshot) {
-    var backrefs = {}
-    for (var j = 0; j < taskbarWindows.length; j++) {
-      var modelWindow = taskbarWindows[j]
-      var maddr = normalizedAddress(modelWindow)
-      if (maddr && !(maddr in backrefs)) backrefs[maddr] = modelWindow
-    }
-    for (var key in byAddr) {
-      var snap = byAddr[key]
-      var real = backrefs[key]
-      if (real) {
-        list.push(real)
-      } else {
-        var pseudo = pseudoByAddress[key]
-        if (!pseudo) {
-          pseudo = {}
-          pseudoByAddress[key] = pseudo
-        }
-        pseudo.address = snap.address
-        pseudo.title = snap.title
-        pseudo.lastIpcObject = snap.lastIpcObject
-        pseudo.wayland = snap.wayland || (real ? real.wayland : null)
-        pseudo.workspace = snap.workspace
-        pseudo.floating = snap.floating
-        pseudo.hidden = snap.hidden
-        pseudo.mapped = true
-        pseudo.fullscreen = snap.fullscreen
-        pseudo.pid = snap.pid
-        pseudo.real = real || null
-        list.push(pseudo)
+  var seen = {}
+  var backrefs = {}
+  for (var j = 0; j < taskbarWindows.length; j++) {
+    var modelWindow = taskbarWindows[j]
+    var maddr = normalizedAddress(modelWindow)
+    if (maddr && !(maddr in backrefs)) backrefs[maddr] = modelWindow
+  }
+  for (var key in byAddr) {
+    var snap = byAddr[key]
+    var real = backrefs[key]
+    if (real) {
+      list.push(real)
+    } else {
+      var pseudo = pseudoByAddress[key]
+      if (!pseudo) {
+        pseudo = {}
+        pseudoByAddress[key] = pseudo
       }
+      pseudo.address = snap.address
+      pseudo.title = snap.title
+      pseudo.lastIpcObject = snap.lastIpcObject
+      pseudo.wayland = snap.wayland || (real ? real.wayland : null)
+      pseudo.workspace = snap.workspace
+      pseudo.floating = snap.floating
+      pseudo.hidden = snap.hidden
+      pseudo.mapped = true
+      pseudo.fullscreen = snap.fullscreen
+      pseudo.pid = snap.pid
+      pseudo.real = real || null
+      list.push(pseudo)
     }
-  } else {
-    for (var i = 0; i < taskbarWindows.length; i++) {
-      if (!normalizedAddress(taskbarWindows[i])) continue
-      list.push(taskbarWindows[i])
-    }
+    seen[key] = true
+  }
+  // Snapshot can lag a newly opened instance; keep live toplevels that
+  // hyprctl has not reported yet so the group lists every window.
+  for (var i = 0; i < taskbarWindows.length; i++) {
+    var extra = taskbarWindows[i]
+    var eaddr = normalizedAddress(extra)
+    if (!eaddr || seen[eaddr]) continue
+    seen[eaddr] = true
+    list.push(extra)
   }
   if (sameWindowList(liveWindows, list)) return { list: liveWindows, changed: false }
   return { list: list, changed: true }

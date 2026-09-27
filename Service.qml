@@ -828,14 +828,12 @@ Item {
       if (root.refreshPending) root.runSnapshot()
     }
     onExited: function(exitCode) {
-      if (exitCode === 0 && snapshotOutput.text) {
-        var raw = String(snapshotOutput.text || "")
-        snapshotOutput.text = ""
-        if (raw.length > 0 && raw.length <= root.snapshotMaxBytes) {
-          try {
-            root.applyClients(JSON.parse(raw))
-          } catch (err) {
-          }
+      if (exitCode !== 0) return
+      var raw = String(snapshotOutput.text || "")
+      if (raw.length > 0 && raw.length <= root.snapshotMaxBytes) {
+        try {
+          root.applyClients(JSON.parse(raw))
+        } catch (err) {
         }
       }
     }

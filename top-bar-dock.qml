@@ -506,10 +506,11 @@ BarWidget {
           spacing: Style.space(6)
 
           Repeater {
-            model: previewCard.previewWindows
+            model: previewCard.tileCount
 
             Column {
-              required property var modelData
+              required property int index
+              readonly property var modelData: previewCard.previewWindows[index]
               width: Style.space(96)
               spacing: Style.space(2)
 

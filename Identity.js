@@ -12,8 +12,11 @@
 //   Two windows of one desktop id   → one chip
 
 function normalizedAddress(toplevel) {
-  if (!toplevel || !toplevel.address) return ""
-  var address = String(toplevel.address)
+  if (!toplevel) return ""
+  var address = String(toplevel.address || "")
+  if (!address && toplevel.lastIpcObject)
+    address = String(toplevel.lastIpcObject.address || "")
+  if (!address) return ""
   return address.indexOf("0x") === 0 ? address : "0x" + address
 }
 
