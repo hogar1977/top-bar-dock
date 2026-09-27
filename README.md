@@ -103,7 +103,7 @@ Built as a standalone dock widget from the dock half of [OmaHarbor](https://gith
 
 ### 1.3.2
 
-- Pin files are opened without following symlinks, without blocking on a FIFO or device, and with a 64 KiB cap — a replaced file can no longer stall or bloat the bar
+- Saved pins load more safely, so a damaged pin file can no longer freeze the bar
 
 ### 1.3.1
 
