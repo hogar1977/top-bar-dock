@@ -750,6 +750,22 @@ Item {
       root.upgradeMatchedPins(next.entries)
   }
 
+  // hyprctl output is app-supplied (title/class), so the producer gets the
+  // byte cap, not the collector — StdioCollector has no limit and would
+  // buffer the whole response first. The +1 byte is a truncation sentinel: a
+  // clipped response always exceeds snapshotMaxBytes and is rejected in
+  // onExited. The script body is a static literal; only the cap is
+  // interpolated, from our own readonly property.
+  function snapshotArgv() {
+    var cap = Math.floor(root.snapshotMaxBytes) + 1
+    if (!(cap > 0)) cap = 1
+    return [
+      "/usr/bin/timeout", "3", "/usr/bin/bash", "--noprofile", "--norc", "-c",
+      "/usr/bin/hyprctl -j clients | /usr/bin/head -c " + cap,
+      "hypr-snapshot"
+    ]
+  }
+
   function scheduleSnapshot() {
     snapshotDebounce.restart()
   }
@@ -817,7 +833,7 @@ Item {
 
   Process {
     id: snapshotProcess
-    command: ["/usr/bin/hyprctl", "-j", "clients"]
+    command: root.snapshotArgv()
     stdout: StdioCollector { id: snapshotOutput; waitForEnd: true }
     onRunningChanged: {
       if (running) {

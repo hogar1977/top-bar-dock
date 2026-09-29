@@ -101,6 +101,10 @@ Built as a standalone dock widget from the dock half of [OmaHarbor](https://gith
 
 ## Changelog
 
+### 1.3.3
+
+- The live window list is capped at 1 MiB at the source, so a very large compositor response can no longer bloat or stall the bar
+
 ### 1.3.2
 
 - Saved pins load more safely, so a damaged pin file can no longer freeze the bar
