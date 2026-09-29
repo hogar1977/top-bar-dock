@@ -103,7 +103,7 @@ Built as a standalone dock widget from the dock half of [OmaHarbor](https://gith
 
 ### 1.3.3
 
-- The live window list is capped at 1 MiB at the source, so a very large compositor response can no longer bloat or stall the bar
+- The bar stays fast even when a lot of windows are open
 
 ### 1.3.2
 
